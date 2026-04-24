@@ -110,7 +110,46 @@ const GENRE_CANONICAL_MAP: Record<string, string> = {
   "空手": "空手（フルコンタクト）",
   "パーソナルトレーニング": "パーソナルジム",
   "フィットネス（総合）": "総合フィットネスジム",
+  "水泳": "その他",
+  "ダンス": "ヒップホップ",
 };
+
+// ================================================================
+// エリア → 地方・都道府県コード変換
+// ================================================================
+const AREA_TO_REGION: Record<string, string> = {
+  北海道: "北海道",
+  青森: "東北", 岩手: "東北", 宮城: "東北", 秋田: "東北", 山形: "東北", 福島: "東北",
+  茨城: "関東", 栃木: "関東", 群馬: "関東", 埼玉: "関東", 千葉: "関東", 東京: "関東", 神奈川: "関東",
+  新潟: "甲信越・北陸", 富山: "甲信越・北陸", 石川: "甲信越・北陸", 福井: "甲信越・北陸", 山梨: "甲信越・北陸", 長野: "甲信越・北陸",
+  岐阜: "東海", 静岡: "東海", 愛知: "東海", 三重: "東海",
+  滋賀: "関西", 京都: "関西", 大阪: "関西", 兵庫: "関西", 奈良: "関西", 和歌山: "関西",
+  鳥取: "中国", 島根: "中国", 岡山: "中国", 広島: "中国", 山口: "中国",
+  徳島: "四国", 香川: "四国", 愛媛: "四国", 高知: "四国",
+  福岡: "九州・沖縄", 佐賀: "九州・沖縄", 長崎: "九州・沖縄", 熊本: "九州・沖縄",
+  大分: "九州・沖縄", 宮崎: "九州・沖縄", 鹿児島: "九州・沖縄", 沖縄: "九州・沖縄",
+};
+
+const AREA_TO_PREF_CODE: Record<string, number> = {
+  北海道: 1,  青森: 2,   岩手: 3,   宮城: 4,   秋田: 5,   山形: 6,   福島: 7,
+  茨城: 8,   栃木: 9,   群馬: 10,  埼玉: 11,  千葉: 12,  東京: 13,  神奈川: 14,
+  新潟: 15,  富山: 16,  石川: 17,  福井: 18,  山梨: 19,  長野: 20,
+  岐阜: 21,  静岡: 22,  愛知: 23,  三重: 24,
+  滋賀: 25,  京都: 26,  大阪: 27,  兵庫: 28,  奈良: 29,  和歌山: 30,
+  鳥取: 31,  島根: 32,  岡山: 33,  広島: 34,  山口: 35,
+  徳島: 36,  香川: 37,  愛媛: 38,  高知: 39,
+  福岡: 40,  佐賀: 41,  長崎: 42,  熊本: 43,  大分: 44,  宮崎: 45,  鹿児島: 46,  沖縄: 47,
+};
+
+function areaToRegion(area: string | null | undefined): string | null {
+  if (!area) return null;
+  return AREA_TO_REGION[area] ?? null;
+}
+
+function areaToPrefCode(area: string | null | undefined): number | null {
+  if (!area) return null;
+  return AREA_TO_PREF_CODE[area] ?? null;
+}
 
 // ================================================================
 // 型定義
@@ -309,10 +348,26 @@ async function findExistingGymId(
   supabase: SupabaseClient,
   raw: GymData
 ): Promise<number | null> {
+  // 1. thegyms_url が最も確実なキー
+  if (raw.thegyms_url) {
+    const { data, error } = await withRetry(
+      `Supabase select thegyms_url: ${raw.gym_slug}`,
+      async () => await supabase
+        .from("gyms")
+        .select("id")
+        .eq("thegyms_url", raw.thegyms_url)
+        .limit(1)
+    );
+    if (error) throw new Error(`Supabase: ${error.message}`);
+    const urlId = data?.[0]?.id ?? null;
+    if (urlId != null) return urlId;
+  }
+
+  // 2. website + name で照合
   const name = cleaned(raw.name);
   if (raw.website && name) {
     const { data, error } = await withRetry(
-      `Supabase select website+name(skip check): ${raw.gym_slug}`,
+      `Supabase select website+name: ${raw.gym_slug}`,
       async () => await supabase
         .from("gyms")
         .select("id")
@@ -324,6 +379,8 @@ async function findExistingGymId(
     const websiteId = data?.[0]?.id ?? null;
     if (websiteId != null) return websiteId;
   }
+
+  // 3. name + address フォールバック
   return findExistingGymIdByNameAddress(supabase, raw);
 }
 
@@ -488,14 +545,28 @@ ${officialText || "（公式サイト情報なし）"}
   ${TAGS.join(" / ")}
 - features は以下のリストからのみ選ぶ:
   ${FEATURES.join(" / ")}
-- menu_items の price は税込の通常料金のみ・数値（¥マーク・カンマなし）
-- 体験料金・トライアル料金・初回体験（無料/有料問わず）は menu_items に含めない（SpotFitでは表示対象外）
+- menu_items は以下の kind で各プランを分類した配列として出力（体験料金は一切含めない）
+  各エントリ: { "kind": string, "name": string, "price": number }
+  kind の種類と判断基準:
+    "monthly_main_plan" : 毎月払う定期会員料。フルタイム/一般/通い放題/女性会員など「利用回数・時間に制限のない」プランが該当。
+                          「月会費など」欄に記載の金額は必ずこれとして含める。
+                          ⚠️ 「週1回コース」「週2回コース」「月4回コース」「デイタイムコース」「ナイトコース」など
+                             利用回数・時間に制限があるプランは "other" にすること（monthly_main_plan にしない）
+    "enrollment_fee"    : 入会金・登録料・事務手数料（入会時に一度だけ払うもの）
+                          「入会金・年会費など」欄の金額はこれとして扱う
+                          「一般（入会金）」のような複合名も enrollment_fee
+    "annual_fee"        : 年会費（年1回払いのもの）
+    "ticket_dropin_private": 回数券・都度払い・パーソナルトレーニング・体験以外の単発利用
+    "other"             : 利用回数・時間が限定された月額プラン（週〇回コース等）、レンタル・オプション等
+  ※ 月会費と入会金が同額でも、別エントリとして両方出力すること
+  ※ price は税込の通常料金のみ・数値（¥マーク・カンマなし）
 - blog_sections: 「ジム選びに直結する情報」だけ最大5件。情報が薄ければ []。
   優先: 料金体系 / クラス・対象者 / 体験・入会フロー / 持ち物・設備 / アクセス。
   除外: キャンペーン告知、GW等の期間営業告知、YouTube更新告知、単なるお知らせ、求人、イベント速報、SNS更新通知。
 - area: **後処理で thegyms の都道府県スラッグから上書きされる**（県・都・府は付けない。例: 高知、愛知、東京）。JSON の area はダミーでもよい。
 - city: **市区町村・区まで**（例: 「高知市」「名古屋市東区」）。県名は含めない。住所から判断できる場合は必ず入れる。不要なら null。
-- base_monthly_price: 一般会員フルタイム相当の月額（円, 数値）だけ。該当なしは null。
+- base_monthly_price: フルタイム・通い放題・一般会員など「利用回数・時間に制限のない」メインプランの月額（円, 数値）。
+  ⚠️ 「週1回コース」「デイタイムコース」等の制限付きプランは選ばないこと。該当なしは null。
 - base_monthly_plan_name: base_monthly_price に対応するプラン名。該当なしは null。
 - base_monthly_price_confidence: 0.0-1.0。明確な一般会員月額なら高く、曖昧なら低くする。
 - rating_avg/rating_count/popularity_score_raw: ソースに根拠がなければ null。
@@ -524,11 +595,9 @@ ${officialText || "（公式サイト情報なし）"}
   "image_urls": string[],
   "tags": string[],
   "features": string[],
-  "menu_items": {
-    "categories": [
-      { "name": string, "items": [{ "name": string, "price": number }] }
-    ]
-  } | null,
+  "menu_items": [
+    { "kind": "monthly_main_plan" | "enrollment_fee" | "annual_fee" | "ticket_dropin_private" | "other", "name": string, "price": number }
+  ] | null,
   "blog_sections": [
     { "title": string, "content": string }
   ],
@@ -614,7 +683,7 @@ function resolveSpotFitLocation(raw: GymData, enrichedCity: unknown): { area: st
   return { area, city };
 }
 
-type FlatMenuItem = { name: string; price: number };
+type FlatMenuItem = { name: string; price: number; kind?: NormalizedPriceKind };
 type NormalizedPriceKind =
   | "monthly_main_plan"
   | "enrollment_fee"
@@ -748,26 +817,32 @@ function classifyPriceKind(name: string): NormalizedPriceKind {
   if (/(入会|登録|事務手数料|初期費用)/i.test(name)) return "enrollment_fee";
   if (/年会費/i.test(name)) return "annual_fee";
   if (/(回数|チケット|都度|ビジター|プライベート|パーソナル|個別)/i.test(name)) return "ticket_dropin_private";
-  if (/(一般|レギュラー|フルタイム|月額|月会費|通い放題|会員)/i.test(name)) return "monthly_main_plan";
+  // 週〇回・月〇回など利用回数が限定されたプランは monthly_main_plan から除外
+  if (/(週[0-9１-９]+回|月[0-9１-９]+回|回\/月|回\/週)/i.test(name)) return "other";
+  if (/(一般|レギュラー|フルタイム|月額|月会費|通い放題|会員|デイタイム|ナイト|朝活)/i.test(name)) return "monthly_main_plan";
   return "other";
 }
 
 function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): { items: NormalizedPriceItem[]; needsReview: boolean } {
+  // AI が kind を付与している場合はそれを優先、なければキーワード分類にフォールバック
+  const effectiveKind = (x: FlatMenuItem): NormalizedPriceKind =>
+    x.kind ?? classifyPriceKind(x.name);
+
   const monthlyOptionLike = /(レンタル|ロッカー|オプション|追加|共済|保険|水素|ウェア)/i;
   const monthlyCandidates = flat
-    .filter((x) => classifyPriceKind(x.name) === "monthly_main_plan" && !monthlyOptionLike.test(x.name))
+    .filter((x) => effectiveKind(x) === "monthly_main_plan" && !monthlyOptionLike.test(x.name))
     .sort((a, b) => a.price - b.price);
   const enrollmentCandidates = flat
-    .filter((x) => classifyPriceKind(x.name) === "enrollment_fee")
+    .filter((x) => effectiveKind(x) === "enrollment_fee")
     .sort((a, b) => a.price - b.price);
   const annualCandidates = flat
-    .filter((x) => classifyPriceKind(x.name) === "annual_fee")
+    .filter((x) => effectiveKind(x) === "annual_fee")
     .sort((a, b) => a.price - b.price);
   const ticketCandidates = flat
-    .filter((x) => classifyPriceKind(x.name) === "ticket_dropin_private")
+    .filter((x) => effectiveKind(x) === "ticket_dropin_private")
     .sort((a, b) => a.price - b.price);
   const otherCandidates = flat
-    .filter((x) => classifyPriceKind(x.name) === "other")
+    .filter((x) => effectiveKind(x) === "other")
     .sort((a, b) => a.price - b.price);
 
   const items: NormalizedPriceItem[] = [];
@@ -824,6 +899,7 @@ function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): { items:
     });
   }
 
+  // items が空の場合は raw フィールドから補完
   if (items.length === 0) {
     const enrollment = parsePriceFromText(raw.enrollment_fee_raw);
     const monthly = parsePriceFromText(raw.monthly_fee_raw);
@@ -832,6 +908,25 @@ function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): { items:
     }
     if (enrollment != null) {
       items.push({ kind: "enrollment_fee", label: "入会金", price: enrollment, source_name: "raw.enrollment_fee_raw", confidence: 0.45 });
+    }
+  } else {
+    // items があっても monthly_main_plan が取れていない場合、raw.monthly_fee_raw で補完
+    const hasMonthlyMainPlan = items.some((x) => x.kind === "monthly_main_plan");
+    if (!hasMonthlyMainPlan) {
+      const rawMonthly = parsePriceFromText(raw.monthly_fee_raw);
+      if (rawMonthly != null) {
+        // 同額の enrollment_fee と区別がつかない場合は confidence を下げる
+        const hasSamePriceEnrollment = items.some(
+          (x) => x.kind === "enrollment_fee" && x.price === rawMonthly
+        );
+        items.unshift({
+          kind: "monthly_main_plan",
+          label: "月会費",
+          price: rawMonthly,
+          source_name: "raw.monthly_fee_raw",
+          confidence: hasSamePriceEnrollment ? 0.4 : 0.55,
+        });
+      }
     }
   }
 
@@ -902,27 +997,66 @@ function computeContentCompletenessScore(
   return Math.max(0, Math.min(100, score));
 }
 
+/**
+ * メイン月会費プランの選択。
+ * 優先順位:
+ *   1. フルタイム/一般/無制限 と明示されたプラン
+ *   2. 週〇回・デイタイム等の制限なしで monthly_main_plan に分類されたプラン
+ *   3. raw.monthly_fee_raw の数値（最後の手段、信頼度低）
+ *
+ * 重要: 「週1回コース」「デイタイム」等の制限付きプランを誤って選ばないよう、
+ *       フルタイム優先ロジックを適用する。
+ */
 function pickBaseMonthlyPlan(
   menuItems: FlatMenuItem[],
   raw: GymData
 ): { price: number | null; planName: string | null; confidence: number } {
-  const include = /(一般|レギュラー|フルタイム|通い放題|月会費|月額|女性会員|男性会員|会員)/i;
   const exclude = /(キッズ|ジュニア|パーソナル|ビジター|回数券|チケット|都度|学生|学割|単発|入会|登録|年会|事務手数料|初期費用|レンタル|ロッカー|オプション|追加|共済|保険|水素|ウェア)/i;
+  // 制限付きプラン（週〇回、デイタイム等）を除外するパターン
+  const limitedPlan = /(週[0-9１-９]+回|月[0-9１-９]+回|回\/月|回\/週|デイタイム|ナイト|朝活)/i;
+  // フルタイム・一般会員を示すパターン（最優先）
+  const fulltimePlan = /(フルタイム|全日|通い放題|一般|レギュラー)/i;
+
   const rawMonthly = parsePriceFromText(raw.monthly_fee_raw);
 
+  // AI が monthly_main_plan を付与した項目の中から選択
+  const aiMonthly = menuItems.filter((x) => x.kind === "monthly_main_plan" && !exclude.test(x.name));
+  if (aiMonthly.length > 0) {
+    // Step 1: フルタイム/一般/通い放題と明示されたプランを最優先
+    const fulltimeCandidates = aiMonthly.filter((x) => fulltimePlan.test(x.name) && !limitedPlan.test(x.name));
+    if (fulltimeCandidates.length > 0) {
+      fulltimeCandidates.sort((a, b) => a.price - b.price);
+      return { price: fulltimeCandidates[0].price, planName: fulltimeCandidates[0].name, confidence: 0.95 };
+    }
+    // Step 2: 制限付きでないプランを次優先
+    const unlimitedCandidates = aiMonthly.filter((x) => !limitedPlan.test(x.name));
+    if (unlimitedCandidates.length > 0) {
+      unlimitedCandidates.sort((a, b) => a.price - b.price);
+      return { price: unlimitedCandidates[0].price, planName: unlimitedCandidates[0].name, confidence: 0.85 };
+    }
+    // Step 3: 制限付きしかない場合（仕方なく最安を返すが信頼度を下げる）
+    aiMonthly.sort((a, b) => a.price - b.price);
+    return { price: aiMonthly[0].price, planName: aiMonthly[0].name, confidence: 0.6 };
+  }
+
+  // キーワードマッチで monthly_main_plan 候補を探す
+  const include = /(一般|レギュラー|フルタイム|通い放題|月会費|月額|女性会員|男性会員|会員)/i;
   if (rawMonthly != null) {
-    const exact = menuItems.find((x) => x.price === rawMonthly && !exclude.test(x.name));
+    const exact = menuItems.find((x) => x.price === rawMonthly && !exclude.test(x.name) && !limitedPlan.test(x.name));
     if (exact) {
       return { price: exact.price, planName: exact.name, confidence: 0.95 };
     }
   }
 
-  const preferred = menuItems.filter((x) => include.test(x.name) && !exclude.test(x.name));
+  const preferred = menuItems.filter((x) => include.test(x.name) && !exclude.test(x.name) && !limitedPlan.test(x.name));
   if (preferred.length > 0) {
-    preferred.sort((a, b) => a.price - b.price);
-    return { price: preferred[0].price, planName: preferred[0].name, confidence: 0.9 };
+    // フルタイム優先、それ以外は安い順
+    const fulltime = preferred.filter((x) => fulltimePlan.test(x.name));
+    const sorted = fulltime.length > 0 ? fulltime : preferred;
+    sorted.sort((a, b) => a.price - b.price);
+    return { price: sorted[0].price, planName: sorted[0].name, confidence: 0.9 };
   }
-  const monthly = menuItems.filter((x) => /(月会費|月額)/i.test(x.name) && !exclude.test(x.name));
+  const monthly = menuItems.filter((x) => /(月会費|月額)/i.test(x.name) && !exclude.test(x.name) && !limitedPlan.test(x.name));
   if (monthly.length > 0) {
     monthly.sort((a, b) => a.price - b.price);
     return { price: monthly[0].price, planName: monthly[0].name, confidence: 0.7 };
@@ -1004,20 +1138,25 @@ function ensureFlatMenuItems(
 
   const flat: FlatMenuItem[] = [];
   const trialLike = /(体験|トライアル|trial|初回)/i;
-  const pushItem = (name: unknown, price: unknown) => {
+  const VALID_KINDS = new Set<string>(["monthly_main_plan", "enrollment_fee", "annual_fee", "ticket_dropin_private", "other"]);
+  const pushItem = (name: unknown, price: unknown, kind?: unknown) => {
     const nm = typeof name === "string" ? name.trim() : "";
     const pr = normalizePrice(price);
     if (!nm || pr == null) return;
     // 体験料金はSpotFitの料金表示対象外なので保存しない
     if (trialLike.test(nm)) return;
-    flat.push({ name: nm, price: pr });
+    const resolvedKind = typeof kind === "string" && VALID_KINDS.has(kind)
+      ? (kind as NormalizedPriceKind)
+      : undefined;
+    flat.push({ name: nm, price: pr, ...(resolvedKind ? { kind: resolvedKind } : {}) });
   };
 
   if (Array.isArray(mi)) {
     for (const row of mi) {
       if (!row || typeof row !== "object") continue;
-      const obj = row as { name?: unknown; price?: unknown };
-      pushItem(obj.name, obj.price);
+      // 新フォーマット: { name, price, kind } の flat 配列（AI が kind で分類済み）
+      const obj = row as { name?: unknown; price?: unknown; kind?: unknown };
+      pushItem(obj.name, obj.price, obj.kind);
     }
   } else if (mi && typeof mi === "object" && "categories" in mi) {
     const categories = (mi as { categories?: unknown }).categories;
@@ -1439,11 +1578,12 @@ async function main() {
         }
 
         // 5. Supabase に保存（website に UNIQUE が無い場合があるため insert / update で分岐）
+        const resolvedArea: string = typeof enriched.area === "string" ? enriched.area : "";
         const record = {
           name: enriched.name ?? raw.name,
           genre: normalizedGenres.genre,
           genres: normalizedGenres.genres,
-          area: enriched.area,
+          area: resolvedArea,
           city: enriched.city ?? null,
           address: enriched.address ?? raw.address,
           access: enriched.access ?? raw.access,
@@ -1476,10 +1616,14 @@ async function main() {
           access_score: enriched.access_score ?? 0,
           recommend_score: enriched.recommend_score ?? 0,
           duplicate_candidate: Boolean(enriched.duplicate_candidate),
-          website:        raw.website,
-          latitude:       lat,
-          longitude:      lng,
-          is_published:   false,
+          website:          raw.website,
+          latitude:         lat,
+          longitude:        lng,
+          is_published:     false,
+          // ── 新規フィールド（STEP 2 の SQL 実行後に有効） ──
+          thegyms_url:      raw.thegyms_url,
+          region:           areaToRegion(resolvedArea),
+          prefecture_code:  areaToPrefCode(resolvedArea),
         };
 
         let rowId: number | null = null;
