@@ -171,6 +171,7 @@ interface GymData {
   features:       string[];
   enrollment_fee_raw?: string | null;
   monthly_fee_raw?:  string | null;
+  annual_fee_raw?: string | null;
   thegyms_table?:    Record<string, string>;
   prefecture:     string;
   area_slug:      string;
@@ -181,6 +182,10 @@ interface RankingFields {
   base_monthly_price: number | null;
   base_monthly_plan_name: string | null;
   base_monthly_price_confidence: number;
+  enrollment_fee: number | null;
+  annual_fee: number | null;
+  monthly_price_min: number | null;
+  monthly_price_max: number | null;
   rating_avg: number | null;
   rating_count: number | null;
   popularity_score_raw: number | null;
@@ -321,6 +326,45 @@ function cleaned(v: string | null | undefined): string | null {
   if (!v) return null;
   const s = v.trim();
   return s ? s : null;
+}
+
+type ExistingGymMeta = {
+  id: number;
+  data_entry_source: string | null;
+  last_editor_type: string | null;
+};
+
+function isHumanManagedGym(meta: ExistingGymMeta | null): boolean {
+  if (!meta) return false;
+  return (
+    meta.last_editor_type === "human" ||
+    meta.data_entry_source === "manual_created" ||
+    meta.data_entry_source === "manual_edited"
+  );
+}
+
+async function fetchGymMetaById(
+  supabase: SupabaseClient,
+  id: number,
+  gymSlugForLog: string
+): Promise<ExistingGymMeta | null> {
+  const { data, error } = await withRetry(
+    `Supabase select gym meta by id: ${gymSlugForLog}`,
+    async () =>
+      await supabase
+        .from("gyms")
+        .select("id,data_entry_source,last_editor_type")
+        .eq("id", id)
+        .limit(1)
+  );
+  if (error) throw new Error(`Supabase: ${error.message}`);
+  const row = data?.[0];
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    data_entry_source: typeof row.data_entry_source === "string" ? row.data_entry_source : null,
+    last_editor_type: typeof row.last_editor_type === "string" ? row.last_editor_type : null,
+  };
 }
 
 async function findExistingGymIdByNameAddress(
@@ -699,6 +743,18 @@ type NormalizedPriceItem = {
   confidence: number;
 };
 
+type PriceNormalizationResult = {
+  items: NormalizedPriceItem[];
+  needsReview: boolean;
+  baseMonthlyPrice: number | null;
+  baseMonthlyPlanName: string | null;
+  baseMonthlyConfidence: number;
+  enrollmentFee: number | null;
+  annualFee: number | null;
+  monthlyPriceMin: number | null;
+  monthlyPriceMax: number | null;
+};
+
 function sanitizeBlogSections(enriched: Record<string, unknown>): void {
   const src = Array.isArray(enriched.blog_sections) ? enriched.blog_sections : [];
   const deny = [
@@ -782,8 +838,8 @@ function relabelMenuItemsByRawFees(
 ): FlatMenuItem[] {
   const enrollment = parsePriceFromText(raw.enrollment_fee_raw);
   const monthly = parsePriceFromText(raw.monthly_fee_raw);
-  const enrollmentLike = /(入会|登録|年会|事務手数料|初期費用)/i;
-  const monthlyLike = /(月会費|月額|会費|一般|レギュラー|フルタイム|通い放題|女性|男性|会員)/i;
+  const enrollmentLike = /(入会|登録|事務手数料|初期費用)/i;
+  const monthlyLike = /(月会費|月額|会費|一般|レギュラー|フルタイム|通い放題|会員)/i;
 
   const out = flat.map((x) => ({ ...x }));
   let enrollmentTagged = false;
@@ -814,23 +870,24 @@ function normalizePlanLabel(name: string): string {
 }
 
 function classifyPriceKind(name: string): NormalizedPriceKind {
-  if (/(入会|登録|事務手数料|初期費用)/i.test(name)) return "enrollment_fee";
-  if (/年会費/i.test(name)) return "annual_fee";
-  if (/(回数|チケット|都度|ビジター|プライベート|パーソナル|個別)/i.test(name)) return "ticket_dropin_private";
-  // 週〇回・月〇回など利用回数が限定されたプランは monthly_main_plan から除外
-  if (/(週[0-9１-９]+回|月[0-9１-９]+回|回\/月|回\/週)/i.test(name)) return "other";
-  if (/(一般|レギュラー|フルタイム|月額|月会費|通い放題|会員|デイタイム|ナイト|朝活)/i.test(name)) return "monthly_main_plan";
+  const n = name.replace(/\s+/g, "");
+  if (/(入会|登録|事務手数料|初期費用)/i.test(n)) return "enrollment_fee";
+  if (/年会費/i.test(n)) return "annual_fee";
+  if (/(回数|チケット|都度|ビジター|プライベート|パーソナル|個別)/i.test(n)) return "ticket_dropin_private";
+  if (/(キッズ|ジュニア|学生|学割)/i.test(n)) return "other";
+  if (/(週[0-9１-９]+回|月[0-9１-９]+回|回\/月|回\/週|デイタイム|ナイト|朝活|平日)/i.test(n)) return "other";
+  if (/(月会費|月額|一般会員|フルタイム|レギュラー|通い放題|会員)/i.test(n)) return "monthly_main_plan";
   return "other";
 }
 
-function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): { items: NormalizedPriceItem[]; needsReview: boolean } {
-  // AI が kind を付与している場合はそれを優先、なければキーワード分類にフォールバック
+function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): PriceNormalizationResult {
   const effectiveKind = (x: FlatMenuItem): NormalizedPriceKind =>
     x.kind ?? classifyPriceKind(x.name);
 
-  const monthlyOptionLike = /(レンタル|ロッカー|オプション|追加|共済|保険|水素|ウェア)/i;
+  const monthlyOptionLike = /(レンタル|ロッカー|オプション|追加|共済|保険|水素|ウェア|サプリ)/i;
   const monthlyCandidates = flat
-    .filter((x) => effectiveKind(x) === "monthly_main_plan" && !monthlyOptionLike.test(x.name))
+    .filter((x) => effectiveKind(x) === "monthly_main_plan")
+    .filter((x) => !monthlyOptionLike.test(x.name))
     .sort((a, b) => a.price - b.price);
   const enrollmentCandidates = flat
     .filter((x) => effectiveKind(x) === "enrollment_fee")
@@ -845,31 +902,54 @@ function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): { items:
     .filter((x) => effectiveKind(x) === "other")
     .sort((a, b) => a.price - b.price);
 
+  const monthlyPriority = /(一般|レギュラー|フルタイム|全日|通い放題|マスター)/i;
+  const preferredMonthly = monthlyCandidates.find((x) => monthlyPriority.test(x.name)) ?? monthlyCandidates[0] ?? null;
+  const monthlyPrices = monthlyCandidates.map((x) => x.price).sort((a, b) => a - b);
+  const monthlyPriceMin = monthlyPrices[0] ?? null;
+  const monthlyPriceMax = monthlyPrices[monthlyPrices.length - 1] ?? null;
+
+  let baseMonthlyPrice: number | null = preferredMonthly?.price ?? null;
+  let baseMonthlyPlanName: string | null = preferredMonthly?.name ?? null;
+  let baseMonthlyConfidence = preferredMonthly ? (monthlyCandidates.length > 1 ? 0.82 : 0.95) : 0;
+
+  const rawMonthly = parsePriceFromText(raw.monthly_fee_raw);
+  const rawEnrollment = parsePriceFromText(raw.enrollment_fee_raw);
+  let usedRawMonthlyFallback = false;
+  if (baseMonthlyPrice == null && rawMonthly != null) {
+    baseMonthlyPrice = rawMonthly;
+    baseMonthlyPlanName = "月会費（raw）";
+    baseMonthlyConfidence = 0.35;
+    usedRawMonthlyFallback = true;
+  }
+
+  const enrollmentFee = enrollmentCandidates[0]?.price ?? rawEnrollment ?? null;
+  const annualFee = annualCandidates[0]?.price ?? parsePriceFromText(raw.annual_fee_raw) ?? null;
+
   const items: NormalizedPriceItem[] = [];
-  if (monthlyCandidates[0]) {
+  if (baseMonthlyPrice != null) {
     items.push({
       kind: "monthly_main_plan",
       label: "一般会員",
-      price: monthlyCandidates[0].price,
-      source_name: monthlyCandidates[0].name,
-      confidence: monthlyCandidates.length > 1 ? 0.78 : 0.92,
+      price: baseMonthlyPrice,
+      source_name: baseMonthlyPlanName ?? "base_monthly_price",
+      confidence: baseMonthlyConfidence,
     });
   }
-  if (enrollmentCandidates[0]) {
+  if (enrollmentFee != null) {
     items.push({
       kind: "enrollment_fee",
       label: "入会金",
-      price: enrollmentCandidates[0].price,
-      source_name: enrollmentCandidates[0].name,
-      confidence: 0.9,
+      price: enrollmentFee,
+      source_name: enrollmentCandidates[0]?.name ?? "raw.enrollment_fee_raw",
+      confidence: enrollmentCandidates[0] ? 0.9 : 0.35,
     });
   }
-  if (annualCandidates[0]) {
+  if (annualFee != null) {
     items.push({
       kind: "annual_fee",
       label: "年会費",
-      price: annualCandidates[0].price,
-      source_name: annualCandidates[0].name,
+      price: annualFee,
+      source_name: annualCandidates[0]?.name ?? "annual_fee",
       confidence: 0.9,
     });
   }
@@ -899,39 +979,33 @@ function buildNormalizedPriceItems(flat: FlatMenuItem[], raw: GymData): { items:
     });
   }
 
-  // items が空の場合は raw フィールドから補完
-  if (items.length === 0) {
-    const enrollment = parsePriceFromText(raw.enrollment_fee_raw);
-    const monthly = parsePriceFromText(raw.monthly_fee_raw);
-    if (monthly != null) {
-      items.push({ kind: "monthly_main_plan", label: "一般会員", price: monthly, source_name: "raw.monthly_fee_raw", confidence: 0.45 });
-    }
-    if (enrollment != null) {
-      items.push({ kind: "enrollment_fee", label: "入会金", price: enrollment, source_name: "raw.enrollment_fee_raw", confidence: 0.45 });
-    }
-  } else {
-    // items があっても monthly_main_plan が取れていない場合、raw.monthly_fee_raw で補完
-    const hasMonthlyMainPlan = items.some((x) => x.kind === "monthly_main_plan");
-    if (!hasMonthlyMainPlan) {
-      const rawMonthly = parsePriceFromText(raw.monthly_fee_raw);
-      if (rawMonthly != null) {
-        // 同額の enrollment_fee と区別がつかない場合は confidence を下げる
-        const hasSamePriceEnrollment = items.some(
-          (x) => x.kind === "enrollment_fee" && x.price === rawMonthly
-        );
-        items.unshift({
-          kind: "monthly_main_plan",
-          label: "月会費",
-          price: rawMonthly,
-          source_name: "raw.monthly_fee_raw",
-          confidence: hasSamePriceEnrollment ? 0.4 : 0.55,
-        });
-      }
-    }
-  }
+  const hasConflictingRawMonthly =
+    rawMonthly != null &&
+    baseMonthlyPrice != null &&
+    !usedRawMonthlyFallback &&
+    rawMonthly !== baseMonthlyPrice;
+  const monthlyEqualsEnrollment =
+    baseMonthlyPrice != null &&
+    enrollmentFee != null &&
+    baseMonthlyPrice === enrollmentFee;
+  const needsReview =
+    monthlyCandidates.length > 1 ||
+    usedRawMonthlyFallback ||
+    baseMonthlyConfidence < 0.8 ||
+    hasConflictingRawMonthly ||
+    monthlyEqualsEnrollment;
 
-  const needsReview = monthlyCandidates.length > 1;
-  return { items, needsReview };
+  return {
+    items,
+    needsReview,
+    baseMonthlyPrice,
+    baseMonthlyPlanName,
+    baseMonthlyConfidence,
+    enrollmentFee,
+    annualFee,
+    monthlyPriceMin,
+    monthlyPriceMax,
+  };
 }
 
 function toAbsoluteUrl(maybeUrl: string, baseUrl: string): string | null {
@@ -997,76 +1071,6 @@ function computeContentCompletenessScore(
   return Math.max(0, Math.min(100, score));
 }
 
-/**
- * メイン月会費プランの選択。
- * 優先順位:
- *   1. フルタイム/一般/無制限 と明示されたプラン
- *   2. 週〇回・デイタイム等の制限なしで monthly_main_plan に分類されたプラン
- *   3. raw.monthly_fee_raw の数値（最後の手段、信頼度低）
- *
- * 重要: 「週1回コース」「デイタイム」等の制限付きプランを誤って選ばないよう、
- *       フルタイム優先ロジックを適用する。
- */
-function pickBaseMonthlyPlan(
-  menuItems: FlatMenuItem[],
-  raw: GymData
-): { price: number | null; planName: string | null; confidence: number } {
-  const exclude = /(キッズ|ジュニア|パーソナル|ビジター|回数券|チケット|都度|学生|学割|単発|入会|登録|年会|事務手数料|初期費用|レンタル|ロッカー|オプション|追加|共済|保険|水素|ウェア)/i;
-  // 制限付きプラン（週〇回、デイタイム等）を除外するパターン
-  const limitedPlan = /(週[0-9１-９]+回|月[0-9１-９]+回|回\/月|回\/週|デイタイム|ナイト|朝活)/i;
-  // フルタイム・一般会員を示すパターン（最優先）
-  const fulltimePlan = /(フルタイム|全日|通い放題|一般|レギュラー)/i;
-
-  const rawMonthly = parsePriceFromText(raw.monthly_fee_raw);
-
-  // AI が monthly_main_plan を付与した項目の中から選択
-  const aiMonthly = menuItems.filter((x) => x.kind === "monthly_main_plan" && !exclude.test(x.name));
-  if (aiMonthly.length > 0) {
-    // Step 1: フルタイム/一般/通い放題と明示されたプランを最優先
-    const fulltimeCandidates = aiMonthly.filter((x) => fulltimePlan.test(x.name) && !limitedPlan.test(x.name));
-    if (fulltimeCandidates.length > 0) {
-      fulltimeCandidates.sort((a, b) => a.price - b.price);
-      return { price: fulltimeCandidates[0].price, planName: fulltimeCandidates[0].name, confidence: 0.95 };
-    }
-    // Step 2: 制限付きでないプランを次優先
-    const unlimitedCandidates = aiMonthly.filter((x) => !limitedPlan.test(x.name));
-    if (unlimitedCandidates.length > 0) {
-      unlimitedCandidates.sort((a, b) => a.price - b.price);
-      return { price: unlimitedCandidates[0].price, planName: unlimitedCandidates[0].name, confidence: 0.85 };
-    }
-    // Step 3: 制限付きしかない場合（仕方なく最安を返すが信頼度を下げる）
-    aiMonthly.sort((a, b) => a.price - b.price);
-    return { price: aiMonthly[0].price, planName: aiMonthly[0].name, confidence: 0.6 };
-  }
-
-  // キーワードマッチで monthly_main_plan 候補を探す
-  const include = /(一般|レギュラー|フルタイム|通い放題|月会費|月額|女性会員|男性会員|会員)/i;
-  if (rawMonthly != null) {
-    const exact = menuItems.find((x) => x.price === rawMonthly && !exclude.test(x.name) && !limitedPlan.test(x.name));
-    if (exact) {
-      return { price: exact.price, planName: exact.name, confidence: 0.95 };
-    }
-  }
-
-  const preferred = menuItems.filter((x) => include.test(x.name) && !exclude.test(x.name) && !limitedPlan.test(x.name));
-  if (preferred.length > 0) {
-    // フルタイム優先、それ以外は安い順
-    const fulltime = preferred.filter((x) => fulltimePlan.test(x.name));
-    const sorted = fulltime.length > 0 ? fulltime : preferred;
-    sorted.sort((a, b) => a.price - b.price);
-    return { price: sorted[0].price, planName: sorted[0].name, confidence: 0.9 };
-  }
-  const monthly = menuItems.filter((x) => /(月会費|月額)/i.test(x.name) && !exclude.test(x.name) && !limitedPlan.test(x.name));
-  if (monthly.length > 0) {
-    monthly.sort((a, b) => a.price - b.price);
-    return { price: monthly[0].price, planName: monthly[0].name, confidence: 0.7 };
-  }
-  if (rawMonthly != null) {
-    return { price: rawMonthly, planName: "月会費（raw）", confidence: 0.4 };
-  }
-  return { price: null, planName: null, confidence: 0.0 };
-}
-
 function extractCampaignFlags(
   enriched: Record<string, unknown>,
   officialText: string
@@ -1086,11 +1090,9 @@ function extractCampaignFlags(
 
 function buildRankingFields(
   enriched: Record<string, unknown>,
-  raw: GymData,
-  officialText: string
+  officialText: string,
+  normalized: PriceNormalizationResult
 ): RankingFields {
-  const menuItems = Array.isArray(enriched.menu_items) ? (enriched.menu_items as FlatMenuItem[]) : [];
-  const monthly = pickBaseMonthlyPlan(menuItems, raw);
   const accessScore = computeAccessScore(typeof enriched.access === "string" ? enriched.access : null);
   const contentScore = computeContentCompletenessScore(enriched, officialText);
   const c = extractCampaignFlags(enriched, officialText);
@@ -1103,9 +1105,13 @@ function buildRankingFields(
     popularityScore * 0.15
   );
   return {
-    base_monthly_price: monthly.price,
-    base_monthly_plan_name: monthly.planName,
-    base_monthly_price_confidence: monthly.confidence,
+    base_monthly_price: normalized.baseMonthlyPrice,
+    base_monthly_plan_name: normalized.baseMonthlyPlanName,
+    base_monthly_price_confidence: normalized.baseMonthlyConfidence,
+    enrollment_fee: normalized.enrollmentFee,
+    annual_fee: normalized.annualFee,
+    monthly_price_min: normalized.monthlyPriceMin,
+    monthly_price_max: normalized.monthlyPriceMax,
     rating_avg: null,
     rating_count: null,
     popularity_score_raw: popularity,
@@ -1167,8 +1173,8 @@ function ensureFlatMenuItems(
         if (!Array.isArray(items)) continue;
         for (const item of items) {
           if (!item || typeof item !== "object") continue;
-          const obj = item as { name?: unknown; price?: unknown };
-          pushItem(obj.name, obj.price);
+          const obj = item as { name?: unknown; price?: unknown; kind?: unknown };
+          pushItem(obj.name, obj.price, obj.kind);
         }
       }
     }
@@ -1551,7 +1557,7 @@ async function main() {
         enriched.data_entry_source = "ai_scraper";
         enriched.last_editor_type = "ai";
         sanitizeBlogSections(enriched as Record<string, unknown>);
-        const ranking = buildRankingFields(enriched as Record<string, unknown>, raw, officialText);
+        const ranking = buildRankingFields(enriched as Record<string, unknown>, officialText, normalizedPrices);
         Object.assign(enriched, ranking);
         const normalizedGenres = normalizeGenresForDb(enriched as Record<string, unknown>, raw);
 
@@ -1606,6 +1612,10 @@ async function main() {
           base_monthly_price: enriched.base_monthly_price ?? null,
           base_monthly_plan_name: enriched.base_monthly_plan_name ?? null,
           base_monthly_price_confidence: enriched.base_monthly_price_confidence ?? 0,
+          enrollment_fee: enriched.enrollment_fee ?? null,
+          annual_fee: enriched.annual_fee ?? null,
+          monthly_price_min: enriched.monthly_price_min ?? null,
+          monthly_price_max: enriched.monthly_price_max ?? null,
           rating_avg: enriched.rating_avg ?? null,
           rating_count: enriched.rating_count ?? null,
           popularity_score_raw: enriched.popularity_score_raw ?? null,
@@ -1641,35 +1651,47 @@ async function main() {
           if (selErr) throw new Error(`Supabase: ${selErr.message}`);
           const existingId = existingRows?.[0]?.id;
           if (existingId != null) {
-            const { data: updRows, error: upErr } = await withRetry(
-              `Supabase update: ${raw.gym_slug}`,
-              async () => await supabase
-                .from("gyms")
-                .update(record)
-                .eq("id", existingId)
-                .select("id")
-            );
-            if (upErr) throw new Error(`Supabase: ${upErr.message}`);
-            rowId = updRows?.[0]?.id ?? null;
-            if (rowId == null)
-              throw new Error(
-                "Supabase: update が 0 行（RLS で更新拒否の可能性）"
-              );
-          } else {
-            const fallbackId = await findExistingGymIdByNameAddress(supabase, raw);
-            if (fallbackId != null) {
+            const meta = await fetchGymMetaById(supabase, existingId, raw.gym_slug);
+            if (isHumanManagedGym(meta)) {
+              rowId = existingId;
+              log.info(`人手管理レコードのため更新スキップ: ${raw.gym_slug}（ID: ${existingId}）`);
+            } else {
               const { data: updRows, error: upErr } = await withRetry(
-                `Supabase update(name+address fallback): ${raw.gym_slug}`,
+                `Supabase update: ${raw.gym_slug}`,
                 async () => await supabase
                   .from("gyms")
                   .update(record)
-                  .eq("id", fallbackId)
+                  .eq("id", existingId)
                   .select("id")
               );
               if (upErr) throw new Error(`Supabase: ${upErr.message}`);
               rowId = updRows?.[0]?.id ?? null;
-              if (rowId == null) {
-                throw new Error("Supabase: fallback update が 0 行");
+              if (rowId == null)
+                throw new Error(
+                  "Supabase: update が 0 行（RLS で更新拒否の可能性）"
+                );
+            }
+          } else {
+            const fallbackId = await findExistingGymIdByNameAddress(supabase, raw);
+            if (fallbackId != null) {
+              const meta = await fetchGymMetaById(supabase, fallbackId, raw.gym_slug);
+              if (isHumanManagedGym(meta)) {
+                rowId = fallbackId;
+                log.info(`人手管理レコードのため更新スキップ: ${raw.gym_slug}（ID: ${fallbackId}）`);
+              } else {
+                const { data: updRows, error: upErr } = await withRetry(
+                  `Supabase update(name+address fallback): ${raw.gym_slug}`,
+                  async () => await supabase
+                    .from("gyms")
+                    .update(record)
+                    .eq("id", fallbackId)
+                    .select("id")
+                );
+                if (upErr) throw new Error(`Supabase: ${upErr.message}`);
+                rowId = updRows?.[0]?.id ?? null;
+                if (rowId == null) {
+                  throw new Error("Supabase: fallback update が 0 行");
+                }
               }
             } else {
             const { data: insRows, error: inErr } = await withRetry(
@@ -1690,17 +1712,23 @@ async function main() {
         } else {
           const fallbackId = await findExistingGymIdByNameAddress(supabase, raw);
           if (fallbackId != null) {
-            const { data: updRows, error: upErr } = await withRetry(
-              `Supabase update(no website fallback): ${raw.gym_slug}`,
-              async () => await supabase
-                .from("gyms")
-                .update(record)
-                .eq("id", fallbackId)
-                .select("id")
-            );
-            if (upErr) throw new Error(`Supabase: ${upErr.message}`);
-            rowId = updRows?.[0]?.id ?? null;
-            if (rowId == null) throw new Error("Supabase: fallback update が 0 行");
+            const meta = await fetchGymMetaById(supabase, fallbackId, raw.gym_slug);
+            if (isHumanManagedGym(meta)) {
+              rowId = fallbackId;
+              log.info(`人手管理レコードのため更新スキップ: ${raw.gym_slug}（ID: ${fallbackId}）`);
+            } else {
+              const { data: updRows, error: upErr } = await withRetry(
+                `Supabase update(no website fallback): ${raw.gym_slug}`,
+                async () => await supabase
+                  .from("gyms")
+                  .update(record)
+                  .eq("id", fallbackId)
+                  .select("id")
+              );
+              if (upErr) throw new Error(`Supabase: ${upErr.message}`);
+              rowId = updRows?.[0]?.id ?? null;
+              if (rowId == null) throw new Error("Supabase: fallback update が 0 行");
+            }
           } else {
             const { data: insRows, error: inErr } = await withRetry(
               `Supabase insert(no website): ${raw.gym_slug}`,

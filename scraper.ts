@@ -78,6 +78,8 @@ interface GymData {
   enrollment_fee_raw: string | null;
   /** table.cft の「月会費」行 */
   monthly_fee_raw: string | null;
+  /** table.cft の「年会費」行 */
+  annual_fee_raw: string | null;
   /** table.cft から取得した主な行（デバッグ・AI用） */
   thegyms_table: Record<string, string>;
   prefecture: string;
@@ -161,6 +163,7 @@ function fingerprintGym(g: GymData): string {
     features: g.features,
     enrollment_fee_raw: g.enrollment_fee_raw,
     monthly_fee_raw: g.monthly_fee_raw,
+    annual_fee_raw: g.annual_fee_raw,
     thegyms_table: g.thegyms_table,
   };
   return crypto.createHash("sha256").update(JSON.stringify(subset)).digest("hex");
@@ -443,6 +446,7 @@ async function scrapeGym(page: Page, entry: StateEntry): Promise<GymData> {
     let capacity: string | null = null;
     let enrollment_fee_raw: string | null = null;
     let monthly_fee_raw: string | null = null;
+    let annual_fee_raw: string | null = null;
     let website: string | null = null;
     const features: string[] = [];
 
@@ -495,6 +499,7 @@ async function scrapeGym(page: Page, entry: StateEntry): Promise<GymData> {
       else if (label.includes("定員") || label.includes("収容")) capacity = textVal || null;
       else if (label.includes("入会")) enrollment_fee_raw = textVal || null;
       else if (label.includes("月会") || label.includes("月額")) monthly_fee_raw = textVal || null;
+      else if (label.includes("年会")) annual_fee_raw = textVal || null;
       else if (label.includes("設備")) {
         textVal
           .split(/[、,・\s]+/)
@@ -522,6 +527,7 @@ async function scrapeGym(page: Page, entry: StateEntry): Promise<GymData> {
       features,
       enrollment_fee_raw,
       monthly_fee_raw,
+      annual_fee_raw,
       thegyms_table: table,
     };
   });
@@ -545,6 +551,7 @@ async function scrapeGym(page: Page, entry: StateEntry): Promise<GymData> {
     features: data.features,
     enrollment_fee_raw: data.enrollment_fee_raw,
     monthly_fee_raw: data.monthly_fee_raw,
+    annual_fee_raw: data.annual_fee_raw,
     thegyms_table: data.thegyms_table,
     prefecture: entry.prefecture,
     area_slug,
